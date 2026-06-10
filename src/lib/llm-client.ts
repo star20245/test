@@ -10,6 +10,14 @@ export { isFetchNetworkError } from "./tauri-fetch"
 export interface StreamCallbacks {
   onToken: (token: string) => void
   onReasoningToken?: (token: string) => void
+  /**
+   * Fired when the assistant emits one or more tool-call requests in a
+   * single turn. May fire zero or once per `streamChat()` call; the
+   * caller aggregates text tokens separately via `onToken`. The consumer
+   * feeds tool results back into the message array and calls
+   * `streamChat()` again for the next turn.
+   */
+  onToolCalls?: (toolCalls: import("./llm-providers").ToolCall[]) => void
   onDone: () => void
   onError: (error: Error) => void
 }
@@ -198,6 +206,11 @@ export async function streamChat(
   // detector.ts.
   let contentCharsEmitted = 0
   let reasoningCharsObserved = 0
+  // Accumulates partial tool_call deltas across lines. OpenAI wires emit
+  // delta.tool_calls[idx].{name,arguments} piece by piece; Anthropic wires
+  // emit content_block_start → input_json_delta → content_block_stop. We
+  // collect the pieces and fire onToolCalls when we see a finished call.
+  let pendingToolCalls: Array<{ id: string; name: string; arguments: string }> = []
   const recordToken = (text: string) => {
     contentCharsEmitted += text.length
     onToken(text)
@@ -206,6 +219,31 @@ export async function streamChat(
     const reasoningParts = extractReasoningTextFromLine(line)
     for (const part of reasoningParts) {
       callbacks.onReasoningToken?.(part)
+    }
+  }
+  const handleParseResult = (result: string | null | import("./llm-providers").StreamParseResult) => {
+    if (result === null || result === undefined) return
+    if (typeof result === "string") {
+      recordToken(result)
+      return
+    }
+    if (result.text && result.text.length > 0) {
+      contentCharsEmitted += result.text.length
+      onToken(result.text)
+    }
+    if (result.tool_calls && result.tool_calls.length > 0) {
+      for (const tc of result.tool_calls) {
+        // OpenAI-style: per-delta carries an index; we append tc in order.
+        // Anthropic start event: id + name, empty arguments.
+        // Anthropic input_json_delta: empty id/name, filled arguments piece.
+        if (tc.id || tc.function.name) {
+          pendingToolCalls.push({ id: tc.id || `tc_${Date.now()}_${pendingToolCalls.length}`, name: tc.function.name || "", arguments: tc.function.arguments || "" })
+        } else if (pendingToolCalls.length > 0) {
+          // Accumulate arguments onto the last pending call (Anthropic delta path).
+          const last = pendingToolCalls[pendingToolCalls.length - 1]
+          last.arguments += tc.function.arguments || ""
+        }
+      }
     }
   }
 
@@ -218,8 +256,7 @@ export async function streamChat(
           const trimmed = lineBuffer.trim()
           reasoningCharsObserved += countReasoningCharsInLine(trimmed)
           recordReasoning(trimmed)
-          const token = providerConfig.parseStream(trimmed)
-          if (token !== null) recordToken(token)
+          handleParseResult(providerConfig.parseStream(trimmed))
         }
         break
       }
@@ -232,10 +269,20 @@ export async function streamChat(
         if (!trimmed) continue
         reasoningCharsObserved += countReasoningCharsInLine(trimmed)
         recordReasoning(trimmed)
-        const token = providerConfig.parseStream(trimmed)
-        if (token !== null) recordToken(token)
+        handleParseResult(providerConfig.parseStream(trimmed))
       }
     }
+
+    // Flush any accumulated tool calls.
+    if (pendingToolCalls.length > 0 && callbacks.onToolCalls) {
+      const flushed: import("./llm-providers").ToolCall[] = pendingToolCalls.map((p) => ({
+        id: p.id,
+        type: "function",
+        function: { name: p.name, arguments: p.arguments },
+      }))
+      callbacks.onToolCalls(flushed)
+    }
+    pendingToolCalls = []
 
     // Stream ended cleanly. If the model produced thinking tokens
     // but no actual answer, surface that as a clear diagnostic

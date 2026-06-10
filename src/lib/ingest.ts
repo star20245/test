@@ -1799,7 +1799,7 @@ export function looksLikeRequirementsDoc(sourceContent: string): boolean {
 function buildRequirementsGenerationInstructions(
   sourceFileName: string,
   summaryPath: string,
-  today: string,
+  _today: string,
 ): string {
   return [
     "## SPECIAL HANDLING: Software Requirement Specification (SRS)",

@@ -164,9 +164,15 @@ describe("parseGoogleLine — Gemini SSE parsing", () => {
 })
 
 describe("parseAnthropicLine — Anthropic SSE parsing", () => {
+  const extractText = (r: string | null | { text?: string | null; tool_calls?: unknown }): string | null => {
+    if (r === null || r === undefined) return null
+    if (typeof r === "string") return r
+    return r.text ?? null
+  }
+
   it("extracts text from a standard text_delta event (with space)", () => {
     const line = 'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}'
-    expect(parseAnthropicLine(line)).toBe("Hello")
+    expect(extractText(parseAnthropicLine(line))).toBe("Hello")
   })
 
   it("extracts text when delta.type is omitted (no-space SSE)", () => {
@@ -174,24 +180,24 @@ describe("parseAnthropicLine — Anthropic SSE parsing", () => {
     // emit content_block_delta with a bare `text` field and no `type` inside
     // delta, and sometimes omit the space after `data:`.
     const line = 'data:{"type":"content_block_delta","index":0,"delta":{"text":"world"}}'
-    expect(parseAnthropicLine(line)).toBe("world")
+    expect(extractText(parseAnthropicLine(line))).toBe("world")
   })
 
   it("extracts text from a complete message event (single-shot SSE)", () => {
     const line =
       'data: {"type":"message","id":"msg_01","role":"assistant","content":[{"type":"text","text":"Hello world"}]}'
-    expect(parseAnthropicLine(line)).toBe("Hello world")
+    expect(extractText(parseAnthropicLine(line))).toBe("Hello world")
   })
 
   it("concatenates all text blocks from a complete message event", () => {
     const line =
       'data: {"type":"message","id":"msg_01","role":"assistant","content":[{"type":"text","text":"Hello "},{"type":"tool_use","id":"tool_1"},{"type":"text","text":"world"}]}'
-    expect(parseAnthropicLine(line)).toBe("Hello world")
+    expect(extractText(parseAnthropicLine(line))).toBe("Hello world")
   })
 
   it("falls back to OpenAI-shaped delta.content when present", () => {
     const line = 'data: {"choices":[{"delta":{"content":"fallback"}}]}'
-    expect(parseAnthropicLine(line)).toBe("fallback")
+    expect(extractText(parseAnthropicLine(line))).toBe("fallback")
   })
 
   it("returns null for non-content-block-delta events without extractable text", () => {

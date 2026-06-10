@@ -30,6 +30,14 @@ export interface MessageReference {
   snippet?: string
 }
 
+export interface ToolActivity {
+  tool: string
+  args: unknown
+  status: "running" | "done" | "error"
+  detail?: string
+  timestamp: number
+}
+
 export interface DisplayMessage {
   id: string
   role: "user" | "assistant" | "system"
@@ -49,6 +57,8 @@ interface ChatState {
   mode: "chat" | "ingest"
   ingestSource: string | null
   maxHistoryMessages: number
+  useAgentMode: boolean
+  toolActivity: ToolActivity[]
 
   // Conversation management
   createConversation: () => string
@@ -68,6 +78,10 @@ interface ChatState {
   clearMessages: () => void
   setMaxHistoryMessages: (n: number) => void
   removeLastAssistantMessage: () => void  // for regenerate: remove last assistant reply
+  setUseAgentMode: (enabled: boolean) => void
+  setToolActivity: (activity: ToolActivity[]) => void
+  appendToolActivity: (activity: ToolActivity) => void
+  clearToolActivity: () => void
 
   // Helpers
   getActiveMessages: () => DisplayMessage[]
@@ -93,6 +107,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   mode: "chat",
   ingestSource: null,
   maxHistoryMessages: 10,
+  useAgentMode: false,
+  toolActivity: [],
 
   createConversation: () => {
     const id = generateConversationId()
@@ -245,6 +261,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
         messages: state.messages.filter((m) => m.id !== msgToRemove.id),
       }
     }),
+
+  setUseAgentMode: (enabled) => set({ useAgentMode: enabled }),
+  setToolActivity: (activity) => set({ toolActivity: activity }),
+  appendToolActivity: (activity) =>
+    set((state) => ({ toolActivity: [...state.toolActivity, activity] })),
+  clearToolActivity: () => set({ toolActivity: [] }),
 
   getActiveMessages: () => {
     const { messages, activeConversationId } = get()

@@ -24,8 +24,62 @@ export type ContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; mediaType: string; dataBase64: string }
 
+/**
+ * A tool-call argument shape. Shared between the `tools` parameter
+ * (what tools are available) and the assistant's response (which tool
+ * it chose and what arguments it sent back).
+ *
+ * `inputSchema` uses plain JSON Schema (not Zod) so we don't pay the
+ * bundle cost of Zod at the provider layer; callers build schemas with
+ * `zodToJsonSchema` / `@ai-sdk/provider-utils` or hand-roll them.
+ */
+export interface ToolDefinition {
+  name: string
+  description: string
+  inputSchema: {
+    type: "object"
+    properties: Record<string, unknown>
+    required?: string[]
+  }
+}
+
+/**
+ * An assistant message requesting a tool call (OpenAI wire style).
+ * `id` and `function.name/arguments` mirror what most providers send
+ * back (OpenAI, Anthropic, DeepSeek, Ollama, Gemini). Keeping this
+ * shape provider-agnostic makes the consumer loop trivial: collect
+ * `tool_calls` from one step, execute, feed results back as tool
+ * messages in the next.
+ */
+export interface ToolCall {
+  id: string
+  type: "function"
+  function: {
+    name: string
+    arguments: string
+  }
+}
+
+/**
+ * A tool result. `role: "tool"` is the OpenAI wire name;
+ * Anthropic's `tool_use` / `tool_result` content blocks map to
+ * the same shape because we only ever carry one result per call
+ * (matching the model's one-per-block convention).
+ */
+export interface ToolResultMessage {
+  role: "tool"
+  content: string
+  /**
+   * Matches the `id` from the assistant's `ToolCall`. Required for
+   * OpenAI and Anthropic; other providers that use positional
+   * matching tolerate extra fields without complaining.
+   */
+  tool_call_id: string
+  name: string
+}
+
 export interface ChatMessage {
-  role: "system" | "user" | "assistant"
+  role: "system" | "user" | "assistant" | "tool"
   /**
    * `string` is the legacy shape — every existing call site uses it,
    * and providers that don't speak vision (or callers that don't
@@ -37,6 +91,12 @@ export interface ChatMessage {
    * `extractOllamaImages` below.
    */
   content: string | ContentBlock[]
+  /**
+   * Present on assistant messages that requested one or more tool
+   * calls. Missing on purely-textual assistant replies, and absent
+   * entirely when the caller didn't send `tools`.
+   */
+  tool_calls?: ToolCall[]
 }
 
 /**
@@ -55,13 +115,27 @@ export interface RequestOverrides {
   max_tokens?: number
   stop?: string | string[]
   reasoning?: ReasoningConfig
+  tools?: ToolDefinition[]
+}
+
+/**
+ * What a single SSE line produced. `text` goes to `onToken`; `tool_calls`
+ * (non-empty array) goes to `onToolCalls`; `null` means "nothing usable in
+ * this line, keep reading". The parser is allowed to return both text and
+ * tool_calls for a single event (some providers interleave them), though
+ * typical wires emit one or the other per line.
+ */
+export interface StreamParseResult {
+  text?: string | null
+  reasoning?: string | null
+  tool_calls?: ToolCall[] | null
 }
 
 interface ProviderConfig {
   url: string
   headers: Record<string, string>
   buildBody: (messages: ChatMessage[], overrides?: RequestOverrides) => unknown
-  parseStream: (line: string) => string | null
+  parseStream: (line: string) => string | null | StreamParseResult
 }
 
 const JSON_CONTENT_TYPE = "application/json"
@@ -137,21 +211,36 @@ function isLocalOrPrivateHttpEndpoint(endpoint: string): boolean {
   }
 }
 
-function parseOpenAiLine(line: string): string | null {
+function parseOpenAiLine(line: string): string | null | StreamParseResult {
   if (!line.startsWith("data:")) return null
   const data = line.slice(5).trim()
   if (data === "[DONE]") return null
   try {
     const parsed = JSON.parse(data) as {
-      choices: Array<{ delta: { content?: string } }>
+      choices: Array<{ delta: { content?: string; tool_calls?: Array<{ type: "function"; function: { name?: string; arguments?: string }; id?: string }> } }>
     }
-    return parsed.choices?.[0]?.delta?.content ?? null
+    const delta = parsed.choices?.[0]?.delta
+    if (delta?.tool_calls && delta.tool_calls.length > 0) {
+      const calls: ToolCall[] = delta.tool_calls
+        .map((tc, idx) => {
+          const fn = tc.function
+          if (!fn) return null
+          return {
+            id: tc.id ?? `tc_${Date.now()}_${idx}`,
+            type: "function",
+            function: { name: fn.name ?? "", arguments: fn.arguments ?? "" },
+          }
+        })
+        .filter((x): x is ToolCall => x !== null)
+      return { text: delta.content ?? null, tool_calls: calls }
+    }
+    return delta?.content ?? null
   } catch {
     return null
   }
 }
 
-export function parseAnthropicLine(line: string): string | null {
+export function parseAnthropicLine(line: string): string | null | StreamParseResult {
   if (!line.startsWith("data:")) return null
   const data = line.slice(5).trim()
   if (data === "[DONE]") return null
@@ -167,6 +256,35 @@ export function parseAnthropicLine(line: string): string | null {
       return (delta.text as string) ?? null
     }
 
+    // Tool use block start: capture `{name: "...", input: {...}}` shape.
+    // Full tool_use payload arrives across content_block_start + delta events.
+    // Callers (llm-client.ts) aggregate deltas across lines into a single
+    // JSON payload, then call onToolCalls when the block ends.
+    if (parsed.type === "content_block_start") {
+      const block = parsed.content_block as Record<string, unknown> | undefined
+      if (block?.type === "tool_use") {
+        const use = block as unknown as { id: string; name: string; input?: Record<string, unknown> }
+        if (typeof use.input === "object" && use.input !== null) {
+          return {
+            tool_calls: [{
+              id: use.id,
+              type: "function",
+              function: { name: use.name, arguments: JSON.stringify(use.input) },
+            }],
+          }
+        }
+        return { tool_calls: [{ id: use.id, type: "function", function: { name: use.name, arguments: "" } }] }
+      }
+    }
+
+    // Tool use delta: `{ partial_json: "..." }` accumulates the `input`.
+    if (parsed.type === "content_block_delta" && delta?.type === "input_json_delta") {
+      const partial = (delta as Record<string, unknown>).partial_json as string | undefined
+      if (typeof partial === "string") {
+        return { tool_calls: [{ id: "", type: "function", function: { name: "", arguments: partial } }] }
+      }
+    }
+
     // Some third-party Anthropic-compatible gateways (e.g. Kimi/Moonshot)
     // emit the complete assistant message as a single SSE event instead
     // of incremental content_block_delta chunks.
@@ -174,10 +292,22 @@ export function parseAnthropicLine(line: string): string | null {
       parsed.type === "message" &&
       Array.isArray(parsed.content)
     ) {
-      const text = (parsed.content as Array<Record<string, unknown>>)
-        .map((block) => typeof block.text === "string" ? block.text : "")
-        .join("")
-      return text.length > 0 ? text : null
+      const content = parsed.content as Array<Record<string, unknown>>
+      const textParts: string[] = []
+      const calls: ToolCall[] = []
+      for (const block of content) {
+        if (block.type === "text" && typeof block.text === "string") {
+          textParts.push(block.text)
+        } else if (block.type === "tool_use") {
+          const u = block as unknown as { id: string; name: string; input?: Record<string, unknown> }
+          calls.push({
+            id: u.id,
+            type: "function",
+            function: { name: u.name, arguments: u.input ? JSON.stringify(u.input) : "" },
+          })
+        }
+      }
+      return { text: textParts.join("") || null, tool_calls: calls.length > 0 ? calls : null }
     }
 
     // Fallback: misconfigured proxies occasionally return OpenAI-shaped
@@ -262,11 +392,42 @@ function buildOpenAiBody(
   // OpenAI (and every /v1/chat/completions clone — DeepSeek, Groq,
   // Ollama, Zhipu, Kimi, xAI, MiniMax OpenAI-compat, ...) accepts these
   // knobs at the top level using the names clients already send.
-  const translated = messages.map((m) => ({
-    role: m.role,
-    content: toOpenAiContent(m.content),
-  }))
-  return { messages: translated, stream: true, ...stripWireAgnosticOverrides(overrides) }
+  const translated = messages.map((m) => {
+    if (m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0) {
+      return {
+        role: "assistant",
+        content: m.content || "",
+        tool_calls: m.tool_calls.map((tc) => ({
+          id: tc.id,
+          type: "function",
+          function: { name: tc.function.name, arguments: tc.function.arguments },
+        })),
+      }
+    }
+    if (m.role === "tool") {
+      return {
+        role: "tool",
+        content: m.content,
+        tool_call_id: (m as unknown as { tool_call_id?: string }).tool_call_id,
+      }
+    }
+    return {
+      role: m.role,
+      content: toOpenAiContent(m.content),
+    }
+  })
+  const body: Record<string, unknown> = {
+    messages: translated,
+    stream: true,
+    ...stripWireAgnosticOverrides(overrides),
+  }
+  if (overrides?.tools && overrides.tools.length > 0) {
+    body.tools = overrides.tools.map((t) => ({
+      type: "function",
+      function: { name: t.name, description: t.description, parameters: t.inputSchema },
+    }))
+  }
+  return body
 }
 
 function stripWireAgnosticOverrides(overrides?: RequestOverrides): Omit<RequestOverrides, "reasoning"> {
@@ -518,7 +679,26 @@ function buildAnthropicBody(
   const systemMessages = messages.filter((m) => m.role === "system")
   const conversationMessages = messages
     .filter((m) => m.role !== "system")
-    .map((m) => ({ role: m.role, content: toAnthropicContent(m.content) }))
+    .map((m) => {
+      if (m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0) {
+        const blocks: unknown[] = []
+        if (typeof m.content === "string" && m.content) blocks.push({ type: "text", text: m.content })
+        for (const tc of m.tool_calls) {
+          let parsed: Record<string, unknown> = {}
+          try { parsed = JSON.parse(tc.function.arguments) } catch { /* model may stream partial JSON */ }
+          blocks.push({ type: "tool_use", id: tc.id, name: tc.function.name, input: parsed })
+        }
+        return { role: "assistant", content: blocks }
+      }
+      if (m.role === "tool") {
+        const tm = m as unknown as ToolResultMessage
+        return {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: tm.tool_call_id, content: tm.content }],
+        }
+      }
+      return { role: m.role, content: toAnthropicContent(m.content) }
+    })
   const systemText = systemMessages
     .map((m) => flattenAnthropicSystem(m.content))
     .join("\n")
@@ -527,7 +707,7 @@ function buildAnthropicBody(
   // Anthropic Messages uses top_p / top_k (Python-style snake_case), a
   // mandatory `max_tokens`, and `stop_sequences` instead of `stop`.
   // Overrides may still set max_tokens to stretch long outputs.
-  return {
+  const body: Record<string, unknown> = {
     messages: conversationMessages,
     ...(system !== undefined ? { system } : {}),
     stream: true,
@@ -539,6 +719,14 @@ function buildAnthropicBody(
       ? { stop_sequences: Array.isArray(overrides.stop) ? overrides.stop : [overrides.stop] }
       : {}),
   }
+  if (overrides?.tools && overrides.tools.length > 0) {
+    body.tools = overrides.tools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      input_schema: t.inputSchema,
+    }))
+  }
+  return body
 }
 
 function buildAnthropicBodyWithReasoning(
